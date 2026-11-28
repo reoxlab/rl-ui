@@ -27,16 +27,23 @@
 // SU clave y SU comportamiento. Por defecto la elección es «system», que
 // sigue a `prefers-color-scheme` del sistema operativo y reacciona a
 // cambios en caliente. El tema efectivo se escribe en
-// `document.documentElement.dataset.theme` y el CSS lo lee con
-// `[data-theme="dark"]`.
+// `document.documentElement.dataset.theme` (`data-theme="light" | "dark"`)
+// y la elección en `document.documentElement.dataset.themeChoice`
+// (`data-theme-choice="system" | "light" | "dark"`).
+//
+// Nota sobre parámetros de URL (`?tema=`): a diferencia de Linuxtlan, las
+// herramientas *RL intencionadamente NO leen `?tema=` de la URL porque varias
+// utilizan parámetros de consulta para compartir ejercicios, fórmulas o
+// gráficas y no existe contrato de enlaces con `?tema=`.
 //
 // Dos niveles de uso:
-// - Funciones puras (`resolveTheme`, `loadThemeChoice`, `saveThemeChoice`):
-//   la misma superficie que usaban TableRL y PlotRL, con la clave de
-//   almacenamiento como parámetro.
+// - Funciones puras (`resolveTheme`, `isThemeChoice`, `loadThemeChoice`,
+//   `saveThemeChoice`, `clearThemeChoice`, `nextThemeChoice`,
+//   `formatThemeButtonLabel`): superficie sin efectos secundarios del DOM.
 // - `createThemeController`: cablea todo el bloque que antes se repetía en
-//   cada `main.ts` (carga, select, `matchMedia`, escritura del tema
-//   efectivo) con una sola llamada.
+//   cada `main.ts` (carga tolerante a fallos, botón cíclico de 3 estados,
+//   `matchMedia` con guarda de entorno, escritura de `data-theme` y
+//   `data-theme-choice`) con una sola llamada.
 
 export interface StorageLike {
   getItem(key: string): string | null
@@ -57,9 +64,29 @@ export function isThemeChoice(value: string | null): value is ThemeChoice {
   return value === 'light' || value === 'dark' || value === 'system'
 }
 
+export function nextThemeChoice(choice: ThemeChoice): ThemeChoice {
+  if (choice === 'system') return 'light'
+  if (choice === 'light') return 'dark'
+  return 'system'
+}
+
+export function formatThemeButtonLabel(
+  choice: ThemeChoice,
+  effectiveTheme: Theme,
+): string {
+  if (choice === 'light') return 'Tema claro. Cambiar a modo oscuro'
+  if (choice === 'dark') return 'Tema oscuro. Cambiar a tema del sistema'
+  const now = effectiveTheme === 'dark' ? 'oscuro' : 'claro'
+  return `Tema del sistema (ahora ${now}). Fijar modo claro`
+}
+
 export function loadThemeChoice(storage: StorageLike, storageKey: string): ThemeChoice {
-  const raw = storage.getItem(storageKey)
-  if (isThemeChoice(raw)) return raw
+  try {
+    const raw = storage.getItem(storageKey)
+    if (isThemeChoice(raw)) return raw
+  } catch {
+    // Almacenamiento bloqueado o inaccesible: fallback seguro a «system».
+  }
   return 'system'
 }
 
@@ -68,21 +95,34 @@ export function saveThemeChoice(
   choice: ThemeChoice,
   storageKey: string,
 ): void {
-  storage.setItem(storageKey, choice)
+  try {
+    storage.setItem(storageKey, choice)
+  } catch {
+    // Cuota excedida o almacenamiento bloqueado: no impedir el cambio visual.
+  }
 }
 
 export function clearThemeChoice(storage: StorageLike, storageKey: string): void {
-  storage.removeItem(storageKey)
+  try {
+    storage.removeItem(storageKey)
+  } catch {
+    // Ignorar errores si el almacenamiento está bloqueado.
+  }
 }
 
 export interface ThemeControllerOptions {
   /** Clave de localStorage propia de la herramienta, p. ej. `difrl-theme-v1`. */
   storageKey: string
-  /** Almacenamiento; por defecto `window.localStorage`. */
-  storage?: StorageLike
-  /** Select `<select>` con las opciones light / dark / system; opcional. */
+  /** Almacenamiento; por defecto `window.localStorage` (con fallback en memoria si falla). */
+  storage?: StorageLike | null
+  /** Botón cíclico `#theme-toggle` de 3 estados (sistema → claro → oscuro → sistema). */
+  button?: HTMLButtonElement | null
+  /**
+   * @deprecated Sustituido por `button`. Ninguna herramienta *RL nueva o
+   * actualizada debe pasarlo.
+   */
   select?: HTMLSelectElement | null
-  /** Se llama cada vez que cambia el tema efectivo (también al iniciar). */
+  /** Se llama cada vez que se aplica el tema (también al iniciar). */
   onThemeChange?: (theme: Theme, choice: ThemeChoice) => void
 }
 
@@ -91,16 +131,17 @@ export interface ThemeController {
   getChoice(): ThemeChoice
   /** Tema efectivo (`light` o `dark`) según la elección y el sistema. */
   getTheme(): Theme
-  /** Guarda la elección, la aplica y sincroniza el select. */
+  /** Guarda la elección, la aplica y sincroniza el botón (o select heredado). */
   setChoice(choice: ThemeChoice): void
-  /** Reaplica el tema efectivo (p. ej. tras cambiar el CSS). */
+  /** Reaplica el tema efectivo y sincroniza atributos del DOM y controles. */
   apply(): void
-  /** Quita los listeners del select y de `matchMedia`. */
+  /** Quita los listeners del botón, del select heredado y de `matchMedia`. */
   dispose(): void
 }
 
 export function createThemeController(options: ThemeControllerOptions): ThemeController {
   const storage = options.storage ?? defaultStorage()
+  const button = options.button ?? null
   const select = options.select ?? null
   let choice = loadThemeChoice(storage, options.storageKey)
   const mediaQuery = defaultMediaQuery()
@@ -113,6 +154,12 @@ export function createThemeController(options: ThemeControllerOptions): ThemeCon
     const theme = resolveTheme(choice, prefersDark())
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.theme = theme
+      document.documentElement.dataset.themeChoice = choice
+    }
+    if (button) {
+      const label = formatThemeButtonLabel(choice, theme)
+      button.setAttribute('aria-label', label)
+      button.setAttribute('title', label)
     }
     if (select) select.value = choice
     options.onThemeChange?.(theme, choice)
@@ -125,6 +172,10 @@ export function createThemeController(options: ThemeControllerOptions): ThemeCon
     apply()
   }
 
+  function onButtonClick(): void {
+    setChoice(nextThemeChoice(choice))
+  }
+
   function onSelectChange(): void {
     if (!select) return
     setChoice(select.value as ThemeChoice)
@@ -134,6 +185,7 @@ export function createThemeController(options: ThemeControllerOptions): ThemeCon
     if (choice === 'system') apply()
   }
 
+  if (button) button.addEventListener('click', onButtonClick)
   if (select) select.addEventListener('change', onSelectChange)
   if (mediaQuery) mediaQuery.addEventListener('change', onMediaChange)
   apply()
@@ -144,20 +196,46 @@ export function createThemeController(options: ThemeControllerOptions): ThemeCon
     setChoice,
     apply,
     dispose: () => {
+      if (button) button.removeEventListener('click', onButtonClick)
       if (select) select.removeEventListener('change', onSelectChange)
       if (mediaQuery) mediaQuery.removeEventListener('change', onMediaChange)
     },
   }
 }
 
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>()
+  return {
+    getItem(key: string): string | null {
+      return map.get(key) ?? null
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, value)
+    },
+    removeItem(key: string): void {
+      map.delete(key)
+    },
+  }
+}
+
 function defaultStorage(): StorageLike {
-  if (typeof window !== 'undefined' && window.localStorage) return window.localStorage
-  throw new Error('rl-ui: no hay window.localStorage; pasa `storage` en las opciones')
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage
+    }
+  } catch {
+    // Si acceder a window.localStorage lanza SecurityError, usar fallback en memoria.
+  }
+  return createMemoryStorage()
 }
 
 function defaultMediaQuery(): MediaQueryList | null {
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)')
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)')
+    }
+  } catch {
+    return null
   }
   return null
 }
