@@ -18,10 +18,6 @@ ahora vive aquí, en un solo lugar, y se arregla una vez para todas.
 
 ## Instalación
 
-```sh
-npm install git+https://git.reoxlab.com/fpena/rl-ui.git
-```
-
 ## Uso rápido
 
 Una sola llamada cablea todo lo que antes se repetía en cada `main.ts`
